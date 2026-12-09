@@ -1,0 +1,83 @@
+# name: test/sql/authz_refused.test
+# description: an authorization function that raises 'quack_refused: <reason>' refuses for good, in the PREPARE and APPEND paths alike (Prefix, PRFX-7237)
+# group: [sql]
+
+require quack
+
+require httpfs
+
+set ignore_error_messages __none__
+
+statement ok con1
+CREATE TABLE t(x INTEGER);
+
+# 'refuse' and the APPEND path's dummy insert raise the marker; 'busy' answers false; 'broken' raises without it.
+statement ok con1
+CREATE MACRO authz_refusing(sid, query) AS CASE
+    WHEN query = 'SELECT ''refuse''' THEN error('quack_refused: statement changes a server-only setting')
+    WHEN query LIKE 'INSERT INTO % VALUES (NULL)' THEN error('quack_refused: appends are refused here')
+    WHEN query = 'SELECT ''busy''' THEN false
+    WHEN query = 'SELECT ''broken''' THEN error('lane state unreadable')
+    ELSE true
+END;
+
+statement ok con1
+SET GLOBAL quack_authorization_function = 'authz_refusing';
+
+query III con1
+CALL quack_serve('quack:localhost', token='asdf');
+----
+quack:localhost	http://localhost:9494	asdf
+
+sleep 100 millisecond
+
+query I con2
+FROM quack_query('quack:localhost', 'SELECT 42', token='asdf');
+----
+42
+
+# The marker: a final refusal with its reason, never the text clients retry as busy
+statement error con2
+FROM quack_query('quack:localhost', 'SELECT ''refuse''', token='asdf');
+----
+Authorization refused: statement changes a server-only setting
+
+statement error con2
+FROM quack_query('quack:localhost', 'SELECT ''refuse''', token='asdf');
+----
+<!REGEX>:.*Authorization failed.*
+
+# false is still busy
+statement error con2
+FROM quack_query('quack:localhost', 'SELECT ''busy''', token='asdf');
+----
+Authorization failed
+
+# an error without the marker is still busy
+statement error con2
+FROM quack_query('quack:localhost', 'SELECT ''broken''', token='asdf');
+----
+Authorization failed
+
+# The APPEND path authorizes a dummy 'INSERT INTO <schema>.<table> VALUES (NULL)'
+statement ok con2
+ATTACH 'quack:localhost' AS r (TOKEN 'asdf');
+
+statement error con2
+INSERT INTO r.t VALUES (1);
+----
+Authorization refused: appends are refused here
+
+statement ok con2
+DETACH r;
+
+query I con1
+SELECT count(*) FROM t;
+----
+0
+
+statement ok con1
+RESET GLOBAL quack_authorization_function;
+
+statement ok con1
+CALL quack_stop('quack:localhost');

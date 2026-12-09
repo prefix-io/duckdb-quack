@@ -239,18 +239,43 @@ static string GetSettingString(DatabaseInstance &db, const string &setting_name)
 	return setting_str;
 }
 
+// An authorization function refuses a request for good by raising an error whose message carries this
+// marker, followed by the reason. The client then sees "Authorization refused: <reason>", which it does not
+// retry. False, NULL and every other error still answer "Authorization failed", which clients retry as busy
+// (Prefix, PRFX-7237).
+static constexpr const char *AUTHORIZATION_REFUSED_MARKER = "quack_refused: ";
+
+struct AuthQueryResult {
+	Value value;
+	// The reason after AUTHORIZATION_REFUSED_MARKER in the auth query's error; empty if it raised no marker.
+	string refusal;
+};
+
 template <typename... ARGS>
-static Value EvaluateAuthQuery(DatabaseInstance &db, const string &sql, ARGS... values) {
+static AuthQueryResult EvaluateAuthQueryWithRefusal(DatabaseInstance &db, const string &sql, ARGS... values) {
 	Connection dummy_connection(db);
 	auto auth_result = dummy_connection.Query(sql, values...);
-	if (!auth_result || auth_result->HasError()) {
-		return Value(false);
+	if (!auth_result) {
+		return {Value(false), string()};
+	}
+	if (auth_result->HasError()) {
+		auto &message = auth_result->GetErrorObject().RawMessage();
+		auto marker = message.find(AUTHORIZATION_REFUSED_MARKER);
+		if (marker == string::npos) {
+			return {Value(false), string()};
+		}
+		return {Value(false), message.substr(marker + strlen(AUTHORIZATION_REFUSED_MARKER))};
 	}
 	auto auth_result_chunk = auth_result->Fetch();
 	if (!auth_result_chunk || auth_result_chunk->size() == 0) {
-		return Value(false);
+		return {Value(false), string()};
 	}
-	return auth_result_chunk->GetValue(0, 0);
+	return {auth_result_chunk->GetValue(0, 0), string()};
+}
+
+template <typename... ARGS>
+static Value EvaluateAuthQuery(DatabaseInstance &db, const string &sql, ARGS... values) {
+	return EvaluateAuthQueryWithRefusal(db, sql, values...).value;
 }
 
 static constexpr idx_t kTokenBytes = 16; // 128 bits
@@ -542,9 +567,13 @@ unique_ptr<QuackMessage> QuackServer::HandleMessageInternal(DatabaseInstance &db
 		auto &connection = *connection_p;
 
 		// TODO do not do this if there is no fun set
-		auto auth_result = EvaluateAuthQuery(
+		auto authorization = EvaluateAuthQueryWithRefusal(
 		    db, StringUtil::Format("SELECT %s(?, ?)", GetSettingString(db, "quack_authorization_function")),
 		    Value(prepare_request_message.ConnectionId()), Value(prepare_request_message.Query()));
+		if (!authorization.refusal.empty()) {
+			return make_uniq<ErrorResponse>("Authorization refused: " + authorization.refusal);
+		}
+		auto &auth_result = authorization.value;
 		if (auth_result.IsNull() ||
 		    (auth_result.type().id() == LogicalTypeId::BOOLEAN && !auth_result.GetValue<bool>())) {
 			return make_uniq<ErrorResponse>("Authorization failed");
@@ -703,9 +732,13 @@ unique_ptr<QuackMessage> QuackServer::HandleMessageInternal(DatabaseInstance &db
 
 		// TODO do not do this if there is no fun set
 		{
-			auto auth_result = EvaluateAuthQuery(
+			auto authorization = EvaluateAuthQueryWithRefusal(
 			    db, StringUtil::Format("SELECT %s(?, ?)", GetSettingString(db, "quack_authorization_function")),
 			    Value(append_request_message.ConnectionId()), Value(dummy_insert_query));
+			if (!authorization.refusal.empty()) {
+				return make_uniq<ErrorResponse>("Authorization refused: " + authorization.refusal);
+			}
+			auto &auth_result = authorization.value;
 			if (auth_result.IsNull() ||
 			    (auth_result.type().id() == LogicalTypeId::BOOLEAN && !auth_result.GetValue<bool>())) {
 				return make_uniq<ErrorResponse>("Authorization failed");
