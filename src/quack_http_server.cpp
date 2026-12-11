@@ -1,6 +1,7 @@
 #include "duckdb/common/serializer/memory_stream.hpp"
 
 #include "quack_server.hpp"
+#include "quack_terminate.hpp"
 #include "quack_message.hpp"
 #include "quack_uri.hpp"
 
@@ -78,6 +79,9 @@ void HttpQuackServer::ListenThread(HttpQuackServer *server, const string &listen
 	// Catch everything so the listener thread never lets an exception escape — that
 	// would call std::terminate and abort the host process.
 	try {
+#if defined(__linux__) && defined(__GLIBC__) && defined(__GLIBCXX__)
+		QuackTerminateTrace trace;
+#endif
 		server->server->listen_after_bind();
 	} catch (...) {
 		server->is_running = false;
